@@ -136,7 +136,10 @@ async def generate(request: Request) -> Response:
 @app.get("/experiment")
 async def experiment():
     core = engine.engine
-    return {"backend": "distserve", "tsc_stream": True, "model": args.model.split("/")[-1],
+    return {"backend": "distserve", "tsc_stream": True,
+            "kv_migration_chunk_blocks": core.cache_config.kv_migration_chunk_blocks,
+            "kv_migration_window": core.cache_config.kv_migration_window,
+            "model": args.model.split("/")[-1],
             "devices": core.context_devices + core.decoding_devices,
             "dtype": core.model_config.dtype, "settings": vars(args)}
 

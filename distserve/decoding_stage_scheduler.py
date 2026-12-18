@@ -111,6 +111,7 @@ class DecodingStageFCFSScheduler(DecodingStageScheduler):
         # and its block are still on the context stage engine's side), then it will be put
         # into the unaccepted queue.
         self.unaccepted_queue: List[MigratingRequest] = []
+        self.migrating_blocks = 0
         # If the current batch is full, the requests will be put into the waiting queue.
         self.waiting_queue: List[Request] = []
         # If one request was in batch_queues before, but swapped out, it will be put into the swapped queue.
@@ -144,9 +145,9 @@ class DecodingStageFCFSScheduler(DecodingStageScheduler):
                 for index in range(self.parallel_config.pipeline_parallel_size)
             ]) + sum([
                 self._get_block_needed(len(req.prompt_token_ids))
-                for req in self.waiting_queue
+                for req in self.waiting_queue if req.request_id != request.request_id
             ]) + self._get_block_needed(request.get_input_len() + request.get_output_len()) \
-                <= self.block_manager.max_num_gpu_blocks
+                <= self.block_manager.max_num_gpu_blocks - self.migrating_blocks
         )
 
     # Requests-related methods
@@ -196,7 +197,7 @@ class DecodingStageFCFSScheduler(DecodingStageScheduler):
         ]) + sum([
             self._get_block_needed(req.get_input_len())
             for req in self.waiting_queue
-        ]) > self.block_manager.max_num_gpu_blocks:
+        ]) + self.migrating_blocks > self.block_manager.max_num_gpu_blocks:
             logger.info("No enough GPU blocks. Swap-out triggered")
             request = self.batch_queues[self.cur_index].requests.pop(-1)
             self.swapped_queue.append(request)
@@ -246,15 +247,34 @@ class DecodingStageFCFSScheduler(DecodingStageScheduler):
 
     async def post_process(self) -> None:
         def should_accept(migrating_req: MigratingRequest) -> bool:
-            return sum([self._get_block_needed(len(req.prompt_token_ids))
-                        for req in self.waiting_queue
-                    ]) < self.block_manager.max_num_gpu_blocks * self.sched_config.waiting_block_prop_threshold \
-                    and self._get_block_needed(len(migrating_req.req.prompt_token_ids)) <= self.block_manager.get_num_avail_gpu_blocks()
+            waiting = sum(self._get_block_needed(r.get_input_len()) for r in self.waiting_queue)
+            if waiting >= self.block_manager.max_num_gpu_blocks * self.sched_config.waiting_block_prop_threshold:
+                return False
+            # DistServe cannot retry a failed decode allocation. Leave space for
+            # active and queued sequences to grow while another KV is in flight.
+            def peak_blocks(req):
+                # The final generated token never enters the KV cache.
+                return self._get_block_needed(req.get_input_len() + req.sampling_params.max_tokens - 1)
+
+            needed = peak_blocks(migrating_req.req)
+            if needed > self.block_manager.max_num_gpu_blocks:
+                raise ValueError(f"Request {migrating_req.req.request_id} needs up to {needed} KV blocks, "
+                                 f"decode capacity is {self.block_manager.max_num_gpu_blocks}")
+            for queue in [self.waiting_queue, *(batch.requests for batch in self.batch_queues)]:
+                for req in queue:
+                    needed += max(0, peak_blocks(req) - self.block_manager.get_allocated_num_blocks(req.request_id))
+            return needed <= self.block_manager.get_num_avail_gpu_blocks()
         while len(self.unaccepted_queue) > 0:
             migrating_req = self.unaccepted_queue[0]
             if should_accept(migrating_req):
                 self.unaccepted_queue.pop(0)
-                await self.engine_migrate_block_callback(migrating_req)
+                # The destination blocks are reserved but the request must not
+                # enter a runnable batch until all its chunks have landed.
+                self.migrating_blocks = len(migrating_req.block_indexes)
+                try:
+                    await self.engine_migrate_block_callback(migrating_req)
+                finally:
+                    self.migrating_blocks = 0
                 self.waiting_queue.append(migrating_req.req)
             else:
                 break
